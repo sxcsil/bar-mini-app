@@ -9,7 +9,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
 
 from .config import settings
 from .db import claim_action, connect, create_pending_user, init_db, row_dict, upsert_user, user_by_telegram_id
@@ -294,7 +294,7 @@ def recipes(q: str = "", x_telegram_init_data: str | None = Header(default=None)
     user = current_user(x_telegram_init_data)
     with connect() as db:
         active_filter = "" if user["role"] == "admin" else " AND is_active = 1"
-        rows = db.execute(f"SELECT * FROM recipes WHERE 1=1{active_filter} ORDER BY sort_order, title").fetchall()
+        rows = db.execute(f"SELECT * FROM recipes WHERE 1=1{active_filter} ORDER BY category COLLATE NOCASE, title COLLATE NOCASE, sort_order").fetchall()
     result = []
     for row in rows:
         item = row_dict(row)
@@ -338,7 +338,7 @@ def staff(x_telegram_init_data: str | None = Header(default=None)):
 def admin_overview(x_telegram_init_data: str | None = Header(default=None)):
     admin_user(x_telegram_init_data)
     with connect() as db:
-        recipes = db.execute("SELECT * FROM recipes ORDER BY is_active DESC, sort_order, title").fetchall()
+        recipes = db.execute("SELECT * FROM recipes ORDER BY is_active DESC, category COLLATE NOCASE, title COLLATE NOCASE, sort_order").fetchall()
         users = db.execute("SELECT id, telegram_id, full_name, role, is_active, created_at FROM users ORDER BY CASE role WHEN 'admin' THEN 1 WHEN 'waiter' THEN 2 WHEN 'bartender' THEN 3 ELSE 4 END, full_name").fetchall()
         requests = db.execute("SELECT r.*, u.full_name FROM day_off_requests r JOIN users u ON u.id = r.user_id ORDER BY r.created_at DESC").fetchall()
         swaps = db.execute("SELECT r.*, u.full_name AS requester_name, t.full_name AS target_name FROM shift_swap_requests r JOIN users u ON u.id = r.requester_id LEFT JOIN users t ON t.id = r.target_user_id ORDER BY r.created_at DESC").fetchall()
@@ -578,6 +578,8 @@ async def shift_swap(request_date: str = Form(...), target_user_id: int | None =
 @app.post("/api/shift-hours")
 async def submit_shift_hours(payload: dict = Body(...), x_telegram_init_data: str | None = Header(default=None)):
     user = approved_user(x_telegram_init_data)
+    if user["role"] != "waiter":
+        raise HTTPException(403, "Указывать часы смены могут только официанты")
     if not claim_action(user["id"], "shift_hours", 5):
         raise HTTPException(429, "Подождите несколько секунд перед повторной отправкой")
     try:
@@ -623,9 +625,14 @@ async def create_shift(cash_amount: float = Form(0), card_amount: float = Form(0
                     f"Наличные: {cash_amount:.2f}\nБезналичные: {card_amount:.2f}\n"
                     f"Комментарий: {comment or '—'}")
             for admin_id in settings.admin_ids:
-                await bot.send_message(admin_id, text)
-                for photo_type, path in saved_paths:
-                    await bot.send_photo(admin_id, FSInputFile(path), caption=f"{photo_type}: фото закрытия")
+                media = [
+                    InputMediaPhoto(
+                        media=FSInputFile(path),
+                        caption=f"{text}\n\nФото: {photo_type}" if index == 0 else f"Фото: {photo_type}",
+                    )
+                    for index, (photo_type, path) in enumerate(saved_paths)
+                ]
+                await bot.send_media_group(admin_id, media)
         finally:
             await bot.session.close()
     return {"ok": True, "shift_id": shift_id}

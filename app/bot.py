@@ -40,7 +40,7 @@ async def help_command(message: Message) -> None:
 @router.message(Command("recipes"))
 async def recipes(message: Message) -> None:
     with connect() as db:
-        rows = db.execute("SELECT title, category FROM recipes WHERE is_active = 1 ORDER BY sort_order, title").fetchall()
+        rows = db.execute("SELECT title, category FROM recipes WHERE is_active = 1 ORDER BY category COLLATE NOCASE, title COLLATE NOCASE, sort_order").fetchall()
     text = "\n".join(f"• {row['title']} — {row['category']}" for row in rows) or "Техкарт пока нет"
     await message.answer(text)
 
@@ -181,7 +181,7 @@ async def shift_hours_reminder_loop(bot: Bot) -> None:
         if now.hour == 22:
             work_date = now.date().isoformat()
             with connect() as db:
-                users = db.execute("SELECT DISTINCT u.id,u.telegram_id,u.full_name FROM schedules s JOIN users u ON u.id=s.user_id LEFT JOIN shift_hour_confirmations h ON h.user_id=s.user_id AND h.work_date=s.work_date AND h.status='approved' LEFT JOIN shift_hour_reminders r ON r.user_id=s.user_id AND r.work_date=s.work_date WHERE s.work_date=? AND h.id IS NULL AND r.user_id IS NULL AND u.is_active=1 AND u.status='approved'", (work_date,)).fetchall()
+                users = db.execute("SELECT DISTINCT u.id,u.telegram_id,u.full_name FROM schedules s JOIN users u ON u.id=s.user_id LEFT JOIN shift_hour_confirmations h ON h.user_id=s.user_id AND h.work_date=s.work_date AND h.status='approved' LEFT JOIN shift_hour_reminders r ON r.user_id=s.user_id AND r.work_date=s.work_date WHERE s.work_date=? AND s.shift_type != 'off' AND h.id IS NULL AND r.user_id IS NULL AND u.role='waiter' AND u.is_active=1 AND u.status='approved'", (work_date,)).fetchall()
             target = f"{settings.mini_app_url}{'&' if '?' in settings.mini_app_url else '?'}open=hours&date={work_date}"
             keyboard = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Указать часы", web_app=WebAppInfo(url=target))]])
             for user in users:
@@ -192,6 +192,36 @@ async def shift_hours_reminder_loop(bot: Bot) -> None:
                 except Exception:
                     logging.exception("Не удалось отправить напоминание о часах пользователю %s", user["telegram_id"])
         await asyncio.sleep(45)
+
+
+async def shift_start_reminder_loop(bot: Bot) -> None:
+    """Notify employees shortly after midnight about their upcoming shift today."""
+    timezone = ZoneInfo("Europe/Moscow")
+    while True:
+        now = datetime.now(timezone)
+        work_date = now.date().isoformat()
+        # Run during the first five minutes after midnight; the database key
+        # prevents duplicates after restarts or overlapping loop iterations.
+        if now.hour == 0 and 1 <= now.minute <= 5:
+            with connect() as db:
+                users = db.execute(
+                    "SELECT DISTINCT u.id,u.telegram_id,u.full_name,s.shift_type "
+                    "FROM schedules s JOIN users u ON u.id=s.user_id "
+                    "WHERE s.work_date=? AND s.shift_type != 'off' AND u.is_active=1 "
+                    "AND u.status='approved' AND u.role IN ('waiter','bartender') AND NOT EXISTS (SELECT 1 FROM shift_start_reminders r "
+                    "WHERE r.user_id=u.id AND r.work_date=?)",
+                    (work_date, work_date),
+                ).fetchall()
+            target = f"{settings.mini_app_url}{'&' if '?' in settings.mini_app_url else '?'}open=schedule"
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть график", web_app=WebAppInfo(url=target))]])
+            for user in users:
+                try:
+                    await bot.send_message(user["telegram_id"], f"Напоминание: сегодня, {datetime.now(timezone).strftime('%d.%m.%Y')}, у вас смена.", reply_markup=keyboard)
+                    with connect() as db:
+                        db.execute("INSERT OR IGNORE INTO shift_start_reminders(user_id, work_date, sent_at) VALUES (?,?,?)", (user["id"], work_date, datetime.utcnow().isoformat()))
+                except Exception:
+                    logging.exception("Не удалось отправить напоминание о смене сотруднику %s", user["id"])
+        await asyncio.sleep(30)
 
 
 async def reservation_digest_loop(bot: Bot) -> None:
@@ -328,15 +358,17 @@ async def run_bot() -> None:
             await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="Приложение", web_app=WebAppInfo(url=menu_url)))
             logging.info("Telegram menu button updated: %s", menu_url)
             reminder_task = asyncio.create_task(shift_hours_reminder_loop(bot))
+            shift_start_task = asyncio.create_task(shift_start_reminder_loop(bot))
             reservation_task = asyncio.create_task(reservation_digest_loop(bot))
             booking_reminder_task = asyncio.create_task(reservation_reminder_loop(bot))
             try:
                 await dp.start_polling(bot)
             finally:
                 reminder_task.cancel()
+                shift_start_task.cancel()
                 reservation_task.cancel()
                 booking_reminder_task.cancel()
-                await asyncio.gather(reminder_task, reservation_task, booking_reminder_task, return_exceptions=True)
+                await asyncio.gather(reminder_task, shift_start_task, reservation_task, booking_reminder_task, return_exceptions=True)
             return
         except TelegramNetworkError as exc:
             logging.error("Telegram недоступен: %s. Повтор через 10 секунд.", exc)

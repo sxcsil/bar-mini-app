@@ -22,3 +22,11 @@ input[type="date"]{display:block;width:100%;min-width:0;max-width:100%;box-sizin
 .reservation-form button{width:100%;min-width:0;max-width:100%;margin-top:3px}
 .reservation-form .result{overflow-wrap:anywhere}
 @media(max-width:560px){.reservation-form{padding:15px}.reservation-form input[type="date"],.reservation-form input[type="time"]{font-size:16px}}
+
+/* Unified warm palette for all sections. */
+:root{--accent:#d29b71;--accent-soft:#382d26;--card:#251f1c;--panel:#211b19}
+.tab.active,.eyebrow{color:var(--accent)}
+.quick-grid button,.cards article,.schedule-item,.photo-slot,.admin-panel{background:var(--card)}
+.primary,.tab.active{border-color:var(--accent)}
+.secondary,.mini-button{background:var(--accent-soft);color:#f1d5bd}
+.page>h2,.section-head h2{color:#f7f2ed}
